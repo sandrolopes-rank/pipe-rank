@@ -21,6 +21,8 @@ import {
   Lock,
   X,
   Save,
+  UserPlus,
+  Check,
 } from "lucide-react";
 
 interface ContaGoogle {
@@ -62,6 +64,14 @@ function formatApelido(raw: string): string {
   return raw.toLowerCase().replace(/\s+/g, "");
 }
 
+function formatDateShort(iso: string): string {
+  try {
+    return new Date(iso).toLocaleDateString("pt-BR");
+  } catch {
+    return iso;
+  }
+}
+
 function formatDatePtBR(iso: string): string {
   try {
     return new Date(iso).toLocaleString("pt-BR", {
@@ -93,14 +103,23 @@ export default function Gestao2FAPage() {
   const [permissoes, setPermissoes] = useState<Permissao2FA[]>([]);
   const [logs, setLogs] = useState<LogAuditoria[]>([]);
 
-  // Sub-aba 1: Delegar / Revogar
-  const [selectedConta, setSelectedConta] = useState("");
-  const [selectedColabId, setSelectedColabId] = useState("");
+  // Busca na aba Acessos
   const [searchPerm, setSearchPerm] = useState("");
-  const [savingPerm, setSavingPerm] = useState(false);
-  const [revokeConfirmId, setRevokeConfirmId] = useState<number | null>(null);
+  const [revokeConfirmApelido, setRevokeConfirmApelido] = useState<string | null>(null);
 
-  // Sub-aba 2: Contas Google
+  // Modal: Liberar Acessos em Lote
+  const [showBatchModal, setShowBatchModal] = useState(false);
+  const [selectedConta, setSelectedConta] = useState("");
+  const [selectedColabIds, setSelectedColabIds] = useState<string[]>([]);
+  const [savingPerm, setSavingPerm] = useState(false);
+
+  // Modal: Editar Acessos de uma Conta
+  const [modalConta, setModalConta] = useState<ContaGoogle | null>(null);
+  const [modalSelectedIds, setModalSelectedIds] = useState<string[]>([]);
+  const [savingModal, setSavingModal] = useState(false);
+
+  // Modal: Conta Google (Criar/Editar)
+  const [showContaModal, setShowContaModal] = useState(false);
   const [editingContaId, setEditingContaId] = useState<number | null>(null);
   const [contaApelido, setContaApelido] = useState("");
   const [contaEmail, setContaEmail] = useState("");
@@ -111,7 +130,8 @@ export default function Gestao2FAPage() {
   const [savingConta, setSavingConta] = useState(false);
   const [syncingDiscord, setSyncingDiscord] = useState(false);
 
-  // Sub-aba 3: Colaboradores
+  // Modal: Colaborador (Criar/Editar)
+  const [showColabModal, setShowColabModal] = useState(false);
   const [editingColabId, setEditingColabId] = useState<number | null>(null);
   const [colabNome, setColabNome] = useState("");
   const [colabDiscordId, setColabDiscordId] = useState("");
@@ -193,29 +213,52 @@ export default function Gestao2FAPage() {
     }
   };
 
-  // --- Handlers: Permissões ---
+  // --- Handlers: Permissões (em lote + modal por conta) ---
+  const toggleColabSelection = (discordId: string) => {
+    setSelectedColabIds((prev) =>
+      prev.includes(discordId) ? prev.filter((id) => id !== discordId) : [...prev, discordId]
+    );
+  };
+
+  const openBatchModal = () => {
+    setSelectedConta("");
+    setSelectedColabIds([]);
+    setShowBatchModal(true);
+  };
+
   const handleLiberarAcesso = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedConta || !selectedColabId) {
-      notifyError("Selecione uma Conta Google e um Colaborador.");
+    if (!selectedConta || selectedColabIds.length === 0) {
+      notifyError("Selecione uma Conta Google e pelo menos um Colaborador.");
       return;
     }
-    const colab = colaboradores.find((c) => c.discord_user_id === selectedColabId);
-    if (!colab) {
-      notifyError("Colaborador não encontrado.");
+    const existingIds = new Set(
+      permissoes.filter((p) => p.conta_apelido === selectedConta).map((p) => p.discord_user_id)
+    );
+    const toInsert = selectedColabIds
+      .filter((id) => !existingIds.has(id))
+      .map((id) => {
+        const colab = colaboradores.find((c) => c.discord_user_id === id);
+        return {
+          conta_apelido: selectedConta,
+          discord_user_id: id,
+          nome_colaborador: colab?.nome ?? null,
+        };
+      });
+
+    if (toInsert.length === 0) {
+      notifyError("Todos os colaboradores selecionados já possuem acesso a esta conta.");
       return;
     }
+
     setSavingPerm(true);
     try {
-      const { error: insertErr } = await supabase.from("permissoes_2fa").insert({
-        conta_apelido: selectedConta,
-        discord_user_id: colab.discord_user_id,
-        nome_colaborador: colab.nome,
-      });
+      const { error: insertErr } = await supabase.from("permissoes_2fa").insert(toInsert);
       if (insertErr) throw insertErr;
-      notifySuccess(`Acesso à conta "${selectedConta}" liberado para ${colab.nome}.`);
-      setSelectedConta("");
-      setSelectedColabId("");
+      notifySuccess(
+        `Acesso à conta "${selectedConta}" liberado para ${toInsert.length} colaborador(es).`
+      );
+      setShowBatchModal(false);
       await loadAll();
     } catch (err) {
       notifyError(err instanceof Error ? err.message : "Erro ao liberar acesso.");
@@ -224,20 +267,83 @@ export default function Gestao2FAPage() {
     }
   };
 
-  const handleRevogarAcesso = async (id: number) => {
+  const handleRevogarConta = async (apelido: string) => {
     try {
-      const { error: delErr } = await supabase.from("permissoes_2fa").delete().eq("id", id);
+      const { error: delErr } = await supabase
+        .from("permissoes_2fa")
+        .delete()
+        .eq("conta_apelido", apelido);
       if (delErr) throw delErr;
-      setRevokeConfirmId(null);
-      notifySuccess("Acesso revogado com sucesso.");
+      setRevokeConfirmApelido(null);
+      notifySuccess(`Todos os acessos à conta "${apelido}" foram revogados.`);
       await loadAll();
     } catch (err) {
-      notifyError(err instanceof Error ? err.message : "Erro ao revogar acesso.");
+      notifyError(err instanceof Error ? err.message : "Erro ao revogar acessos.");
+    }
+  };
+
+  const openEditModal = (conta: ContaGoogle) => {
+    const currentIds = permissoes
+      .filter((p) => p.conta_apelido === conta.apelido)
+      .map((p) => p.discord_user_id);
+    setModalConta(conta);
+    setModalSelectedIds(currentIds);
+  };
+
+  const toggleModalColab = (discordId: string) => {
+    setModalSelectedIds((prev) =>
+      prev.includes(discordId) ? prev.filter((id) => id !== discordId) : [...prev, discordId]
+    );
+  };
+
+  const handleSaveModal = async () => {
+    if (!modalConta) return;
+    setSavingModal(true);
+    try {
+      const currentPerms = permissoes.filter((p) => p.conta_apelido === modalConta.apelido);
+      const currentSet = new Set(currentPerms.map((p) => p.discord_user_id));
+      const nextSet = new Set(modalSelectedIds);
+
+      const toAdd = modalSelectedIds
+        .filter((id) => !currentSet.has(id))
+        .map((id) => {
+          const colab = colaboradores.find((c) => c.discord_user_id === id);
+          return {
+            conta_apelido: modalConta.apelido,
+            discord_user_id: id,
+            nome_colaborador: colab?.nome ?? null,
+          };
+        });
+
+      const toRemoveIds = currentPerms
+        .filter((p) => !nextSet.has(p.discord_user_id))
+        .map((p) => p.id);
+
+      if (toAdd.length > 0) {
+        const { error: insErr } = await supabase.from("permissoes_2fa").insert(toAdd);
+        if (insErr) throw insErr;
+      }
+
+      if (toRemoveIds.length > 0) {
+        const { error: delErr } = await supabase
+          .from("permissoes_2fa")
+          .delete()
+          .in("id", toRemoveIds);
+        if (delErr) throw delErr;
+      }
+
+      notifySuccess(`Acessos da conta "${modalConta.apelido}" atualizados.`);
+      setModalConta(null);
+      await loadAll();
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : "Erro ao atualizar acessos.");
+    } finally {
+      setSavingModal(false);
     }
   };
 
   // --- Handlers: Contas Google ---
-  const resetContaForm = () => {
+  const openNewContaModal = () => {
     setEditingContaId(null);
     setContaApelido("");
     setContaEmail("");
@@ -245,6 +351,7 @@ export default function Gestao2FAPage() {
     setShowSecret(false);
     setContaAberto(false);
     setContaAtiva(true);
+    setShowContaModal(true);
   };
 
   const startEditConta = (c: ContaGoogle) => {
@@ -255,6 +362,7 @@ export default function Gestao2FAPage() {
     setShowSecret(false);
     setContaAberto(c.acesso_aberto);
     setContaAtiva(c.ativa);
+    setShowContaModal(true);
   };
 
   const handleSaveConta = async (e: React.FormEvent) => {
@@ -290,7 +398,7 @@ export default function Gestao2FAPage() {
         if (insErr) throw insErr;
         notifySuccess(`Conta "${apelidoLimpo}" cadastrada.`);
       }
-      resetContaForm();
+      setShowContaModal(false);
       await loadAll();
       await syncDiscordMenu(true);
     } catch (err) {
@@ -316,16 +424,18 @@ export default function Gestao2FAPage() {
   };
 
   // --- Handlers: Colaboradores ---
-  const resetColabForm = () => {
+  const openNewColabModal = () => {
     setEditingColabId(null);
     setColabNome("");
     setColabDiscordId("");
+    setShowColabModal(true);
   };
 
   const startEditColab = (c: Colaborador2FA) => {
     setEditingColabId(c.id);
     setColabNome(c.nome);
     setColabDiscordId(c.discord_user_id);
+    setShowColabModal(true);
   };
 
   const handleSaveColab = async (e: React.FormEvent) => {
@@ -352,7 +462,7 @@ export default function Gestao2FAPage() {
         if (insErr) throw insErr;
         notifySuccess(`Colaborador "${nome}" cadastrado.`);
       }
-      resetColabForm();
+      setShowColabModal(false);
       await loadAll();
     } catch (err) {
       notifyError(err instanceof Error ? err.message : "Erro ao salvar colaborador.");
@@ -384,22 +494,39 @@ export default function Gestao2FAPage() {
     return map;
   }, [colaboradores]);
 
-  const filteredPermissoes = useMemo(() => {
+  const permsByConta = useMemo(() => {
+    const map = new Map<string, Permissao2FA[]>();
+    for (const p of permissoes) {
+      const list = map.get(p.conta_apelido) ?? [];
+      list.push(p);
+      map.set(p.conta_apelido, list);
+    }
+    return map;
+  }, [permissoes]);
+
+  const filteredContasPerm = useMemo(() => {
     const q = searchPerm.trim().toLowerCase();
-    if (!q) return permissoes;
-    return permissoes.filter(
-      (p) =>
-        p.conta_apelido.toLowerCase().includes(q) ||
-        (p.nome_colaborador ?? "").toLowerCase().includes(q) ||
-        p.discord_user_id.toLowerCase().includes(q)
-    );
-  }, [permissoes, searchPerm]);
+    if (!q) return contas;
+    return contas.filter((c) => {
+      if (c.apelido.toLowerCase().includes(q) || c.email.toLowerCase().includes(q)) {
+        return true;
+      }
+      const list = permsByConta.get(c.apelido) ?? [];
+      return list.some(
+        (p) =>
+          (p.nome_colaborador ?? "").toLowerCase().includes(q) ||
+          p.discord_user_id.toLowerCase().includes(q)
+      );
+    });
+  }, [contas, permsByConta, searchPerm]);
 
   if (priv.loading) {
     return (
-      <DashboardLayout>
-        <div className="p-8 text-sm" style={{ color: "var(--muted)" }}>
-          Verificando permissões...
+      <DashboardLayout userEmail={priv.email}>
+        <div className="min-h-[60vh] flex items-center justify-center">
+          <div className="text-sm" style={{ color: "var(--muted)" }}>
+            Carregando...
+          </div>
         </div>
       </DashboardLayout>
     );
@@ -407,9 +534,14 @@ export default function Gestao2FAPage() {
 
   if (!isAdmin) {
     return (
-      <DashboardLayout>
-        <div className="p-8 max-w-xl mx-auto mt-12 rounded-xl border text-center"
-          style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
+      <DashboardLayout userEmail={priv.email}>
+        <div
+          className="p-8 max-w-xl mx-auto mt-12 rounded-xl text-center"
+          style={{
+            background: `linear-gradient(135deg, var(--card-bg), var(--background))`,
+            border: "1px solid var(--card-border)",
+          }}
+        >
           <Lock className="w-10 h-10 mx-auto mb-3" style={{ color: "var(--muted)" }} />
           <h1 className="text-lg font-semibold mb-1" style={{ color: "var(--foreground)" }}>
             Acesso Restrito
@@ -423,710 +555,1282 @@ export default function Gestao2FAPage() {
   }
 
   const tabs: Array<{ key: SubTab; label: string; icon: typeof ShieldCheck }> = [
-    { key: "permissoes", label: "Delegar e Revogar Acessos", icon: ShieldCheck },
-    { key: "contas", label: "Contas Google & Secret Keys", icon: KeyRound },
-    { key: "colaboradores", label: "Colaboradores (IDs Discord)", icon: Users },
-    { key: "logs", label: "Logs de Auditoria", icon: ScrollText },
+    { key: "permissoes", label: "Acessos", icon: ShieldCheck },
+    { key: "contas", label: "Contas Google", icon: KeyRound },
+    { key: "colaboradores", label: "Colaboradores", icon: Users },
+    { key: "logs", label: "Auditoria", icon: ScrollText },
   ];
 
   return (
-    <DashboardLayout>
-      <div className="p-6 max-w-6xl mx-auto space-y-6">
-        {/* Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <DashboardLayout userEmail={priv.email}>
+      {/* Header idêntico ao padrão Gerenciamento de Usuários */}
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+        <div className="flex items-center gap-3">
+          <div
+            className="w-10 h-10 rounded-xl flex items-center justify-center"
+            style={{
+              background: `linear-gradient(135deg, color-mix(in srgb, var(--accent) 20%, transparent), color-mix(in srgb, var(--accent) 10%, transparent))`,
+              border: `1px solid color-mix(in srgb, var(--accent) 25%, transparent)`,
+            }}
+          >
+            <ShieldCheck size={18} style={{ color: "var(--accent-text)" }} />
+          </div>
           <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2.5" style={{ color: "var(--foreground)" }}>
-              <ShieldCheck className="w-6 h-6" style={{ color: "var(--primary)" }} />
+            <h1 className="text-lg font-bold" style={{ color: "var(--foreground)" }}>
               Gestão 2FA (Discord)
             </h1>
-            <p className="text-sm mt-1" style={{ color: "var(--muted)" }}>
-              Controle de acesso às contas Google, colaboradores autorizados no Discord e auditoria de uso.
+            <p className="text-xs" style={{ color: "var(--muted)" }}>
+              Acesso restrito ao administrador
             </p>
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Segmented Pill Tabs */}
+          <div
+            className="flex items-center rounded-lg overflow-hidden p-0.5 gap-0.5"
+            style={{ border: "1px solid var(--input-border)", background: "var(--input-bg)" }}
+          >
+            {tabs.map((t) => {
+              const Icon = t.icon;
+              const active = tab === t.key;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setTab(t.key)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-all cursor-pointer ${
+                    active
+                      ? "hover:opacity-90"
+                      : "hover:bg-[var(--nav-active-bg)] hover:text-[var(--foreground)]"
+                  }`}
+                  style={{
+                    background: active
+                      ? `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`
+                      : "transparent",
+                    color: active ? "#ffffff" : "var(--muted)",
+                    boxShadow: active
+                      ? "0 2px 8px color-mix(in srgb, var(--accent) 35%, transparent)"
+                      : undefined,
+                  }}
+                >
+                  <Icon size={12} />
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Botão secundário de sincronização Discord */}
           <button
             type="button"
             onClick={() => syncDiscordMenu(false)}
             disabled={syncingDiscord}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium border transition-colors cursor-pointer disabled:opacity-50"
+            title="Sincronizar Menu /2fa no Discord"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer disabled:opacity-50"
             style={{
-              background: "var(--surface)",
-              borderColor: "var(--border)",
+              background: "var(--input-bg)",
+              border: "1px solid var(--input-border)",
               color: "var(--foreground)",
             }}
           >
-            <RefreshCw className={`w-4 h-4 ${syncingDiscord ? "animate-spin" : ""}`} />
-            {syncingDiscord ? "Sincronizando..." : "Sincronizar Menu Discord"}
+            <RefreshCw size={12} className={syncingDiscord ? "animate-spin" : ""} />
+            {syncingDiscord ? "Sincronizando..." : "Sincronizar Discord"}
+          </button>
+
+          {/* Botão Primário contextual da aba */}
+          {tab === "permissoes" && (
+            <button
+              type="button"
+              onClick={openBatchModal}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white transition-all cursor-pointer hover:opacity-90"
+              style={{
+                background: `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`,
+                boxShadow: "0 2px 8px color-mix(in srgb, var(--accent) 35%, transparent)",
+              }}
+            >
+              <Plus size={14} />
+              Liberar Acessos
+            </button>
+          )}
+          {tab === "contas" && (
+            <button
+              type="button"
+              onClick={openNewContaModal}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white transition-all cursor-pointer hover:opacity-90"
+              style={{
+                background: `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`,
+                boxShadow: "0 2px 8px color-mix(in srgb, var(--accent) 35%, transparent)",
+              }}
+            >
+              <Plus size={14} />
+              Nova Conta
+            </button>
+          )}
+          {tab === "colaboradores" && (
+            <button
+              type="button"
+              onClick={openNewColabModal}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white transition-all cursor-pointer hover:opacity-90"
+              style={{
+                background: `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`,
+                boxShadow: "0 2px 8px color-mix(in srgb, var(--accent) 35%, transparent)",
+              }}
+            >
+              <UserPlus size={14} />
+              Novo Colaborador
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Alerts */}
+      {error && (
+        <div
+          className="mb-4 flex items-center gap-2 px-4 py-3 rounded-lg text-sm"
+          style={{
+            background: "color-mix(in srgb, var(--danger) 10%, transparent)",
+            border: "1px solid color-mix(in srgb, var(--danger) 30%, transparent)",
+            color: "var(--danger)",
+          }}
+        >
+          <AlertTriangle size={14} />
+          {error}
+          <button onClick={() => setError(null)} className="ml-auto cursor-pointer">
+            <X size={12} />
           </button>
         </div>
-
-        {/* Feedback banners */}
-        {error && (
-          <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg border text-sm bg-red-500/10 border-red-500/30 text-red-400">
-            <span className="flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              {error}
-            </span>
-            <button type="button" onClick={() => setError(null)} className="cursor-pointer">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-        {success && (
-          <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg border text-sm bg-emerald-500/10 border-emerald-500/30 text-emerald-400">
-            <span className="flex items-center gap-2">
-              <CheckCircle className="w-4 h-4 shrink-0" />
-              {success}
-            </span>
-            <button type="button" onClick={() => setSuccess(null)} className="cursor-pointer">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-
-        {/* Sub-abas */}
-        <div className="flex flex-wrap gap-2 border-b pb-3" style={{ borderColor: "var(--border)" }}>
-          {tabs.map((t) => {
-            const Icon = t.icon;
-            const active = tab === t.key;
-            return (
-              <button
-                key={t.key}
-                type="button"
-                onClick={() => setTab(t.key)}
-                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer"
-                style={
-                  active
-                    ? {
-                        background: "var(--nav-active-bg)",
-                        color: "var(--foreground)",
-                        border: "1px solid var(--nav-active-border)",
-                      }
-                    : {
-                        color: "var(--muted)",
-                        border: "1px solid transparent",
-                      }
-                }
-              >
-                <Icon className="w-4 h-4" />
-                {t.label}
-              </button>
-            );
-          })}
+      )}
+      {success && (
+        <div
+          className="mb-4 flex items-center gap-2 px-4 py-3 rounded-lg text-sm"
+          style={{
+            background: "color-mix(in srgb, var(--success) 10%, transparent)",
+            border: "1px solid color-mix(in srgb, var(--success) 30%, transparent)",
+            color: "var(--success)",
+          }}
+        >
+          <CheckCircle size={14} />
+          {success}
+          <button onClick={() => setSuccess(null)} className="ml-auto cursor-pointer">
+            <X size={12} />
+          </button>
         </div>
+      )}
 
-        {loading ? (
-          <div className="py-12 text-center text-sm" style={{ color: "var(--muted)" }}>
-            Carregando dados...
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+        {[
+          { label: "Total de Contas", value: contas.length, icon: KeyRound, colorVar: "var(--accent-text)" },
+          { label: "Contas Ativas", value: contasAtivas.length, icon: CheckCircle, colorVar: "var(--success)" },
+          { label: "Acessos Liberados", value: permissoes.length, icon: ShieldCheck, colorVar: "var(--warning)" },
+          { label: "Colaboradores", value: colaboradores.length, icon: Users, colorVar: "var(--accent-text)" },
+        ].map((stat) => (
+          <div
+            key={stat.label}
+            className="rounded-xl p-4"
+            style={{
+              background: `linear-gradient(135deg, var(--card-bg), var(--background))`,
+              border: "1px solid var(--card-border)",
+            }}
+          >
+            <div className="flex items-center gap-2 mb-2">
+              <stat.icon size={14} style={{ color: stat.colorVar }} />
+              <span className="text-xs" style={{ color: "var(--muted)" }}>
+                {stat.label}
+              </span>
+            </div>
+            <p className="text-2xl font-bold" style={{ color: stat.colorVar }}>
+              {stat.value}
+            </p>
           </div>
-        ) : (
-          <>
-            {/* 1. DELEGAR E REVOGAR ACESSOS */}
-            {tab === "permissoes" && (
-              <div className="space-y-6">
-                <form
-                  onSubmit={handleLiberarAcesso}
-                  className="p-5 rounded-xl border grid grid-cols-1 md:grid-cols-3 gap-4 items-end"
-                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
-                      Conta Google (ativas)
-                    </label>
-                    <select
-                      value={selectedConta}
-                      onChange={(e) => setSelectedConta(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border text-sm outline-none"
-                      style={{
-                        background: "var(--background)",
-                        borderColor: "var(--border)",
-                        color: "var(--foreground)",
-                      }}
-                    >
-                      <option value="">Selecione uma conta...</option>
-                      {contasAtivas.map((c) => (
-                        <option key={c.id} value={c.apelido}>
-                          {c.apelido} ({c.email})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+        ))}
+      </div>
 
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
-                      Colaborador (Discord)
-                    </label>
-                    <select
-                      value={selectedColabId}
-                      onChange={(e) => setSelectedColabId(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border text-sm outline-none"
-                      style={{
-                        background: "var(--background)",
-                        borderColor: "var(--border)",
-                        color: "var(--foreground)",
-                      }}
-                    >
-                      <option value="">Selecione um colaborador...</option>
-                      {colaboradores.map((c) => (
-                        <option key={c.id} value={c.discord_user_id}>
-                          {c.nome} ({c.discord_user_id})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <button
-                      type="submit"
-                      disabled={savingPerm}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white cursor-pointer disabled:opacity-50"
-                      style={{ background: "var(--primary)" }}
-                    >
-                      <Plus className="w-4 h-4" />
-                      {savingPerm ? "Liberando..." : "Liberar Acesso"}
-                    </button>
-                  </div>
-                </form>
-
-                <div
-                  className="rounded-xl border overflow-hidden"
-                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div
-                    className="p-4 border-b flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-                    style={{ borderColor: "var(--border)" }}
-                  >
-                    <h2 className="text-sm font-semibold" style={{ color: "var(--foreground)" }}>
-                      Permissões Ativas ({filteredPermissoes.length})
-                    </h2>
-                    <div className="relative w-full sm:w-72">
-                      <Search
-                        className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
-                        style={{ color: "var(--muted)" }}
-                      />
-                      <input
-                        type="text"
-                        value={searchPerm}
-                        onChange={(e) => setSearchPerm(e.target.value)}
-                        placeholder="Filtrar por conta, nome ou ID..."
-                        className="w-full pl-9 pr-3 py-1.5 rounded-lg border text-sm outline-none"
-                        style={{
-                          background: "var(--background)",
-                          borderColor: "var(--border)",
-                          color: "var(--foreground)",
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm text-left">
-                      <thead>
-                        <tr className="border-b text-xs uppercase" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
-                          <th className="px-4 py-3">Conta</th>
-                          <th className="px-4 py-3">Colaborador</th>
-                          <th className="px-4 py-3">ID do Discord</th>
-                          <th className="px-4 py-3">Data</th>
-                          <th className="px-4 py-3 text-right">Ação</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredPermissoes.length === 0 ? (
-                          <tr>
-                            <td colSpan={5} className="px-4 py-8 text-center" style={{ color: "var(--muted)" }}>
-                              Nenhuma permissão encontrada.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredPermissoes.map((p) => (
-                            <tr key={p.id} className="border-b last:border-b-0" style={{ borderColor: "var(--border)" }}>
-                              <td className="px-4 py-3 font-medium" style={{ color: "var(--foreground)" }}>
-                                {p.conta_apelido}
-                              </td>
-                              <td className="px-4 py-3" style={{ color: "var(--foreground)" }}>
-                                {p.nome_colaborador || colabByDiscordId.get(p.discord_user_id)?.nome || "—"}
-                              </td>
-                              <td className="px-4 py-3 font-mono text-xs" style={{ color: "var(--muted)" }}>
-                                {p.discord_user_id}
-                              </td>
-                              <td className="px-4 py-3 text-xs" style={{ color: "var(--muted)" }}>
-                                {formatDatePtBR(p.criado_em)}
-                              </td>
-                              <td className="px-4 py-3 text-right">
-                                {revokeConfirmId === p.id ? (
-                                  <div className="inline-flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRevogarAcesso(p.id)}
-                                      className="px-2.5 py-1 rounded text-xs font-medium bg-red-600 text-white cursor-pointer"
-                                    >
-                                      Confirmar
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setRevokeConfirmId(null)}
-                                      className="px-2.5 py-1 rounded text-xs border cursor-pointer"
-                                      style={{ borderColor: "var(--border)", color: "var(--muted)" }}
-                                    >
-                                      Cancelar
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => setRevokeConfirmId(p.id)}
-                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-red-400 hover:bg-red-500/10 cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                    Revogar
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
+      {loading ? (
+        <div className="py-12 text-center text-sm" style={{ color: "var(--muted)" }}>
+          Carregando dados...
+        </div>
+      ) : (
+        <>
+          {/* 1. ABA ACESSOS (Delegar e Revogar) */}
+          {tab === "permissoes" && (
+            <div
+              className="rounded-xl overflow-hidden"
+              style={{
+                background: `linear-gradient(135deg, var(--card-bg), var(--background))`,
+                border: "1px solid var(--card-border)",
+              }}
+            >
+              <div
+                className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                style={{ borderBottom: "1px solid var(--table-border)" }}
+              >
+                <span className="text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                  Contas & Permissões ({filteredContasPerm.length})
+                </span>
+                <div className="relative w-full sm:w-72">
+                  <Search
+                    size={13}
+                    className="absolute left-3 top-1/2 -translate-y-1/2"
+                    style={{ color: "var(--muted)" }}
+                  />
+                  <input
+                    type="text"
+                    value={searchPerm}
+                    onChange={(e) => setSearchPerm(e.target.value)}
+                    placeholder="Buscar conta, e-mail ou pessoa..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg text-xs outline-none"
+                    style={{
+                      background: "var(--input-bg)",
+                      border: "1px solid var(--input-border)",
+                      color: "var(--foreground)",
+                    }}
+                  />
                 </div>
               </div>
-            )}
 
-            {/* 2. CONTAS GOOGLE & SECRET KEYS */}
-            {tab === "contas" && (
-              <div className="space-y-6">
-                <form
-                  onSubmit={handleSaveConta}
-                  className="p-5 rounded-xl border space-y-4"
-                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-sm font-semibold" style={{ color: "var(--foreground)" }}>
-                      {editingContaId !== null ? "Editar Conta Google" : "Nova Conta Google"}
-                    </h2>
-                    {editingContaId !== null && (
-                      <button
-                        type="button"
-                        onClick={resetContaForm}
-                        className="text-xs underline cursor-pointer"
-                        style={{ color: "var(--muted)" }}
-                      >
-                        Cancelar edição
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    <div>
-                      <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
-                        Apelido (lowercase, sem espaços)
-                      </label>
-                      <input
-                        type="text"
-                        value={contaApelido}
-                        onChange={(e) => setContaApelido(formatApelido(e.target.value))}
-                        placeholder="ex: google_ads_principal"
-                        className="w-full px-3 py-2 rounded-lg border text-sm outline-none"
-                        style={{
-                          background: "var(--background)",
-                          borderColor: "var(--border)",
-                          color: "var(--foreground)",
-                        }}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
-                        E-mail
-                      </label>
-                      <input
-                        type="email"
-                        value={contaEmail}
-                        onChange={(e) => setContaEmail(e.target.value)}
-                        placeholder="conta@empresa.com"
-                        className="w-full px-3 py-2 rounded-lg border text-sm outline-none"
-                        style={{
-                          background: "var(--background)",
-                          borderColor: "var(--border)",
-                          color: "var(--foreground)",
-                        }}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
-                        Secret Key (TOTP)
-                      </label>
-                      <div className="relative">
-                        <input
-                          type={showSecret ? "text" : "password"}
-                          value={contaSecret}
-                          onChange={(e) => setContaSecret(e.target.value)}
-                          placeholder="••••••••••••"
-                          className="w-full pl-3 pr-10 py-2 rounded-lg border text-sm outline-none"
-                          style={{
-                            background: "var(--background)",
-                            borderColor: "var(--border)",
-                            color: "var(--foreground)",
-                          }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowSecret((v) => !v)}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
-                          style={{ color: "var(--muted)" }}
-                          title={showSecret ? "Ocultar" : "Exibir"}
-                        >
-                          {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-                    <div className="flex flex-wrap items-center gap-6">
-                      <label className="inline-flex items-center gap-2 text-sm cursor-pointer" style={{ color: "var(--foreground)" }}>
-                        <input
-                          type="checkbox"
-                          checked={contaAberto}
-                          onChange={(e) => setContaAberto(e.target.checked)}
-                          className="rounded"
-                        />
-                        Acesso Aberto (qualquer colaborador)
-                      </label>
-
-                      <label className="inline-flex items-center gap-2 text-sm cursor-pointer" style={{ color: "var(--foreground)" }}>
-                        <input
-                          type="checkbox"
-                          checked={contaAtiva}
-                          onChange={(e) => setContaAtiva(e.target.checked)}
-                          className="rounded"
-                        />
-                        Conta Ativa
-                      </label>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={savingConta}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white cursor-pointer disabled:opacity-50"
-                      style={{ background: "var(--primary)" }}
-                    >
-                      <Save className="w-4 h-4" />
-                      {savingConta ? "Salvando..." : editingContaId !== null ? "Atualizar Conta" : "Cadastrar Conta"}
-                    </button>
-                  </div>
-                </form>
-
-                <div
-                  className="rounded-xl border overflow-hidden"
-                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm text-left">
-                      <thead>
-                        <tr className="border-b text-xs uppercase" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
-                          <th className="px-4 py-3">Apelido</th>
-                          <th className="px-4 py-3">E-mail</th>
-                          <th className="px-4 py-3">Status</th>
-                          <th className="px-4 py-3">Acesso</th>
-                          <th className="px-4 py-3 text-right">Ações</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {contas.length === 0 ? (
-                          <tr>
-                            <td colSpan={5} className="px-4 py-8 text-center" style={{ color: "var(--muted)" }}>
-                              Nenhuma conta cadastrada.
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead>
+                    <tr style={{ borderBottom: "1px solid var(--table-border)" }}>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Conta Google
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Status
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Pessoas Liberadas
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Data
+                      </th>
+                      <th className="text-right px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Ações
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredContasPerm.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="text-center py-12 text-sm" style={{ color: "var(--muted)" }}>
+                          Nenhuma conta encontrada.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredContasPerm.map((c) => {
+                        const list = permsByConta.get(c.apelido) ?? [];
+                        const latestDate = list.length > 0 ? list[0].criado_em : c.criado_em;
+                        const initial = (c.apelido[0] || "C").toUpperCase();
+                        return (
+                          <tr
+                            key={c.id}
+                            className="transition-colors"
+                            style={{ borderBottom: "1px solid var(--table-border)" }}
+                            onMouseEnter={(e) =>
+                              (e.currentTarget.style.background = "var(--table-row-hover)")
+                            }
+                            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                          >
+                            <td className="px-4 py-3">
+                              <div className="flex items-center gap-3">
+                                <div
+                                  className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
+                                  style={{
+                                    background: "color-mix(in srgb, var(--accent) 18%, transparent)",
+                                    color: "var(--accent-text)",
+                                  }}
+                                >
+                                  {initial}
+                                </div>
+                                <div>
+                                  <div className="text-sm font-medium" style={{ color: "var(--foreground)" }}>
+                                    {c.apelido}
+                                  </div>
+                                  <div className="text-xs" style={{ color: "var(--muted)" }}>
+                                    {c.email}
+                                  </div>
+                                </div>
+                              </div>
                             </td>
-                          </tr>
-                        ) : (
-                          contas.map((c) => (
-                            <tr key={c.id} className="border-b last:border-b-0" style={{ borderColor: "var(--border)" }}>
-                              <td className="px-4 py-3 font-medium" style={{ color: "var(--foreground)" }}>
-                                {c.apelido}
-                              </td>
-                              <td className="px-4 py-3" style={{ color: "var(--muted)" }}>
-                                {c.email}
-                              </td>
-                              <td className="px-4 py-3">
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleContaStatus(c)}
-                                  className={`px-2.5 py-0.5 rounded-full text-xs font-medium cursor-pointer ${
-                                    c.ativa
-                                      ? "bg-emerald-500/15 text-emerald-400"
-                                      : "bg-zinc-500/15 text-zinc-400"
-                                  }`}
+                            <td className="px-4 py-3">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium"
+                                  style={{
+                                    background: c.ativa
+                                      ? "color-mix(in srgb, var(--success) 14%, transparent)"
+                                      : "color-mix(in srgb, var(--muted) 14%, transparent)",
+                                    color: c.ativa ? "var(--success)" : "var(--muted)",
+                                  }}
                                 >
                                   {c.ativa ? "Ativa" : "Inativa"}
-                                </button>
-                              </td>
-                              <td className="px-4 py-3">
-                                <span
-                                  className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                                    c.acesso_aberto
-                                      ? "bg-blue-500/15 text-blue-400"
-                                      : "bg-amber-500/15 text-amber-400"
-                                  }`}
-                                >
-                                  {c.acesso_aberto ? "Aberta" : "Restrita"}
                                 </span>
-                              </td>
-                              <td className="px-4 py-3 text-right">
+                                {c.acesso_aberto && (
+                                  <span
+                                    className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium"
+                                    style={{
+                                      background: "color-mix(in srgb, var(--accent) 16%, transparent)",
+                                      color: "var(--accent-text)",
+                                    }}
+                                  >
+                                    Aberta
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3">
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(c)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-opacity hover:opacity-80"
+                                style={{
+                                  background: "var(--input-bg)",
+                                  border: "1px solid var(--input-border)",
+                                  color: "var(--foreground)",
+                                }}
+                              >
+                                <Users size={12} style={{ color: "var(--accent-text)" }} />
+                                {list.length} {list.length === 1 ? "pessoa" : "pessoas"}
+                              </button>
+                            </td>
+                            <td className="px-4 py-3 text-xs" style={{ color: "var(--foreground)" }}>
+                              {formatDateShort(latestDate)}
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => startEditConta(c)}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium hover:bg-white/5 cursor-pointer"
-                                  style={{ color: "var(--foreground)" }}
+                                  onClick={() => openEditModal(c)}
+                                  title="Editar usuários com acesso"
+                                  className="p-1.5 rounded-lg transition-colors cursor-pointer hover:bg-white/5"
+                                  style={{
+                                    border: "1px solid var(--input-border)",
+                                    color: "var(--muted)",
+                                  }}
                                 >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                  Editar
+                                  <Pencil size={13} />
                                 </button>
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* 3. COLABORADORES (IDS DISCORD) */}
-            {tab === "colaboradores" && (
-              <div className="space-y-6">
-                <form
-                  onSubmit={handleSaveColab}
-                  className="p-5 rounded-xl border grid grid-cols-1 md:grid-cols-3 gap-4 items-end"
-                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
-                      Nome do Colaborador
-                    </label>
-                    <input
-                      type="text"
-                      value={colabNome}
-                      onChange={(e) => setColabNome(e.target.value)}
-                      placeholder="Ex: João Silva"
-                      className="w-full px-3 py-2 rounded-lg border text-sm outline-none"
-                      style={{
-                        background: "var(--background)",
-                        borderColor: "var(--border)",
-                        color: "var(--foreground)",
-                      }}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
-                      Discord User ID (numérico)
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={colabDiscordId}
-                      onChange={(e) => setColabDiscordId(e.target.value.replace(/\D/g, ""))}
-                      placeholder="Ex: 123456789012345678"
-                      className="w-full px-3 py-2 rounded-lg border text-sm font-mono outline-none"
-                      style={{
-                        background: "var(--background)",
-                        borderColor: "var(--border)",
-                        color: "var(--foreground)",
-                      }}
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="submit"
-                      disabled={savingColab}
-                      className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white cursor-pointer disabled:opacity-50"
-                      style={{ background: "var(--primary)" }}
-                    >
-                      <Save className="w-4 h-4" />
-                      {savingColab
-                        ? "Salvando..."
-                        : editingColabId !== null
-                          ? "Atualizar"
-                          : "Cadastrar"}
-                    </button>
-                    {editingColabId !== null && (
-                      <button
-                        type="button"
-                        onClick={resetColabForm}
-                        className="px-3 py-2 rounded-lg border text-sm cursor-pointer"
-                        style={{ borderColor: "var(--border)", color: "var(--muted)" }}
-                      >
-                        Cancelar
-                      </button>
-                    )}
-                  </div>
-                </form>
-
-                <div
-                  className="rounded-xl border overflow-hidden"
-                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm text-left">
-                      <thead>
-                        <tr className="border-b text-xs uppercase" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
-                          <th className="px-4 py-3">Nome</th>
-                          <th className="px-4 py-3">Discord User ID</th>
-                          <th className="px-4 py-3">Cadastrado em</th>
-                          <th className="px-4 py-3 text-right">Ações</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {colaboradores.length === 0 ? (
-                          <tr>
-                            <td colSpan={4} className="px-4 py-8 text-center" style={{ color: "var(--muted)" }}>
-                              Nenhum colaborador cadastrado.
+                                {list.length > 0 &&
+                                  (revokeConfirmApelido === c.apelido ? (
+                                    <span className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRevogarConta(c.apelido)}
+                                        className="px-2 py-1 rounded text-[11px] font-medium bg-red-600 text-white cursor-pointer"
+                                      >
+                                        Confirmar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setRevokeConfirmApelido(null)}
+                                        className="px-2 py-1 rounded text-[11px] cursor-pointer"
+                                        style={{
+                                          border: "1px solid var(--input-border)",
+                                          color: "var(--muted)",
+                                        }}
+                                      >
+                                        Não
+                                      </button>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setRevokeConfirmApelido(c.apelido)}
+                                      title="Revogar todos os acessos desta conta"
+                                      className="p-1.5 rounded-lg transition-colors cursor-pointer hover:bg-red-500/10 text-red-400"
+                                      style={{ border: "1px solid var(--input-border)" }}
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  ))}
+                              </div>
                             </td>
                           </tr>
-                        ) : (
-                          colaboradores.map((c) => (
-                            <tr key={c.id} className="border-b last:border-b-0" style={{ borderColor: "var(--border)" }}>
-                              <td className="px-4 py-3 font-medium" style={{ color: "var(--foreground)" }}>
-                                {c.nome}
-                              </td>
-                              <td className="px-4 py-3 font-mono text-xs" style={{ color: "var(--muted)" }}>
-                                {c.discord_user_id}
-                              </td>
-                              <td className="px-4 py-3 text-xs" style={{ color: "var(--muted)" }}>
-                                {formatDatePtBR(c.criado_em)}
-                              </td>
-                              <td className="px-4 py-3 text-right space-x-2">
-                                <button
-                                  type="button"
-                                  onClick={() => startEditColab(c)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium hover:bg-white/5 cursor-pointer"
-                                  style={{ color: "var(--foreground)" }}
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                  Editar
-                                </button>
-                                {deleteColabConfirmId === c.id ? (
-                                  <span className="inline-flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteColab(c.id)}
-                                      className="px-2.5 py-1 rounded text-xs font-medium bg-red-600 text-white cursor-pointer"
-                                    >
-                                      Confirmar
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setDeleteColabConfirmId(null)}
-                                      className="px-2 py-1 rounded text-xs border cursor-pointer"
-                                      style={{ borderColor: "var(--border)", color: "var(--muted)" }}
-                                    >
-                                      Cancelar
-                                    </button>
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => setDeleteColabConfirmId(c.id)}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-red-400 hover:bg-red-500/10 cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                    Excluir
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
-            )}
+            </div>
+          )}
 
-            {/* 4. LOGS DE AUDITORIA */}
-            {tab === "logs" && (
-              <div
-                className="rounded-xl border overflow-hidden"
-                style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-              >
-                <div className="p-4 border-b flex items-center justify-between" style={{ borderColor: "var(--border)" }}>
-                  <h2 className="text-sm font-semibold" style={{ color: "var(--foreground)" }}>
-                    Logs de Auditoria (últimos 200 registros)
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={loadAll}
-                    className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border cursor-pointer"
-                    style={{ borderColor: "var(--border)", color: "var(--muted)" }}
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Atualizar
-                  </button>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-                    <thead>
-                      <tr className="border-b text-xs uppercase" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
-                        <th className="px-4 py-3">Colaborador / ID Discord</th>
-                        <th className="px-4 py-3">Conta Solicitada</th>
-                        <th className="px-4 py-3">Status</th>
-                        <th className="px-4 py-3">Data / Hora</th>
+          {/* 2. ABA CONTAS GOOGLE */}
+          {tab === "contas" && (
+            <div
+              className="rounded-xl overflow-hidden"
+              style={{
+                background: `linear-gradient(135deg, var(--card-bg), var(--background))`,
+                border: "1px solid var(--card-border)",
+              }}
+            >
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead>
+                    <tr style={{ borderBottom: "1px solid var(--table-border)" }}>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Conta
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Status
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Visibilidade
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Criado em
+                      </th>
+                      <th className="text-right px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Ações
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {contas.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="text-center py-12 text-sm" style={{ color: "var(--muted)" }}>
+                          Nenhuma conta cadastrada.
+                        </td>
                       </tr>
-                    </thead>
-                    <tbody>
-                      {logs.length === 0 ? (
-                        <tr>
-                          <td colSpan={4} className="px-4 py-8 text-center" style={{ color: "var(--muted)" }}>
-                            Nenhum log registrado.
+                    ) : (
+                      contas.map((c) => (
+                        <tr
+                          key={c.id}
+                          className="transition-colors"
+                          style={{ borderBottom: "1px solid var(--table-border)" }}
+                          onMouseEnter={(e) =>
+                            (e.currentTarget.style.background = "var(--table-row-hover)")
+                          }
+                          onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                        >
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-3">
+                              <div
+                                className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
+                                style={{
+                                  background: "color-mix(in srgb, var(--accent) 18%, transparent)",
+                                  color: "var(--accent-text)",
+                                }}
+                              >
+                                {(c.apelido[0] || "C").toUpperCase()}
+                              </div>
+                              <div>
+                                <div className="text-sm font-medium" style={{ color: "var(--foreground)" }}>
+                                  {c.apelido}
+                                </div>
+                                <div className="text-xs" style={{ color: "var(--muted)" }}>
+                                  {c.email}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleContaStatus(c)}
+                              className="px-2.5 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+                              style={{
+                                background: c.ativa
+                                  ? "color-mix(in srgb, var(--success) 14%, transparent)"
+                                  : "color-mix(in srgb, var(--muted) 14%, transparent)",
+                                color: c.ativa ? "var(--success)" : "var(--muted)",
+                              }}
+                            >
+                              {c.ativa ? "Ativa" : "Inativa"}
+                            </button>
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className="px-2.5 py-0.5 rounded-full text-[11px] font-medium"
+                              style={{
+                                background: c.acesso_aberto
+                                  ? "color-mix(in srgb, var(--accent) 16%, transparent)"
+                                  : "color-mix(in srgb, var(--warning) 16%, transparent)",
+                                color: c.acesso_aberto ? "var(--accent-text)" : "var(--warning)",
+                              }}
+                            >
+                              {c.acesso_aberto ? "Aberta" : "Restrita"}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-xs" style={{ color: "var(--foreground)" }}>
+                            {formatDateShort(c.criado_em)}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => startEditConta(c)}
+                              title="Editar conta"
+                              className="p-1.5 rounded-lg transition-colors cursor-pointer hover:bg-white/5"
+                              style={{
+                                border: "1px solid var(--input-border)",
+                                color: "var(--muted)",
+                              }}
+                            >
+                              <Pencil size={13} />
+                            </button>
                           </td>
                         </tr>
-                      ) : (
-                        logs.map((l) => {
-                          const colab = colabByDiscordId.get(l.discord_user_id);
-                          const permitido = l.status.toUpperCase() === "PERMITIDO";
-                          return (
-                            <tr key={l.id} className="border-b last:border-b-0" style={{ borderColor: "var(--border)" }}>
-                              <td className="px-4 py-3">
-                                <div className="font-medium" style={{ color: "var(--foreground)" }}>
-                                  {colab ? colab.nome : "Desconhecido"}
-                                </div>
-                                <div className="font-mono text-xs" style={{ color: "var(--muted)" }}>
-                                  {l.discord_user_id}
-                                </div>
-                              </td>
-                              <td className="px-4 py-3 font-medium" style={{ color: "var(--foreground)" }}>
-                                {l.conta_apelido}
-                              </td>
-                              <td className="px-4 py-3">
-                                <span
-                                  className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                                    permitido
-                                      ? "bg-emerald-500/15 text-emerald-400"
-                                      : "bg-red-500/15 text-red-400"
-                                  }`}
-                                >
-                                  {l.status}
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 3. ABA COLABORADORES */}
+          {tab === "colaboradores" && (
+            <div
+              className="rounded-xl overflow-hidden"
+              style={{
+                background: `linear-gradient(135deg, var(--card-bg), var(--background))`,
+                border: "1px solid var(--card-border)",
+              }}
+            >
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead>
+                    <tr style={{ borderBottom: "1px solid var(--table-border)" }}>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Colaborador
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Discord User ID
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Cadastrado em
+                      </th>
+                      <th className="text-right px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Ações
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {colaboradores.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="text-center py-12 text-sm" style={{ color: "var(--muted)" }}>
+                          Nenhum colaborador cadastrado.
+                        </td>
+                      </tr>
+                    ) : (
+                      colaboradores.map((c) => (
+                        <tr
+                          key={c.id}
+                          className="transition-colors"
+                          style={{ borderBottom: "1px solid var(--table-border)" }}
+                          onMouseEnter={(e) =>
+                            (e.currentTarget.style.background = "var(--table-row-hover)")
+                          }
+                          onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                        >
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-3">
+                              <div
+                                className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
+                                style={{
+                                  background: "color-mix(in srgb, var(--accent) 18%, transparent)",
+                                  color: "var(--accent-text)",
+                                }}
+                              >
+                                {(c.nome[0] || "U").toUpperCase()}
+                              </div>
+                              <span className="text-sm font-medium" style={{ color: "var(--foreground)" }}>
+                                {c.nome}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-xs" style={{ color: "var(--muted)" }}>
+                            {c.discord_user_id}
+                          </td>
+                          <td className="px-4 py-3 text-xs" style={{ color: "var(--foreground)" }}>
+                            {formatDateShort(c.criado_em)}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => startEditColab(c)}
+                                title="Editar colaborador"
+                                className="p-1.5 rounded-lg transition-colors cursor-pointer hover:bg-white/5"
+                                style={{
+                                  border: "1px solid var(--input-border)",
+                                  color: "var(--muted)",
+                                }}
+                              >
+                                <Pencil size={13} />
+                              </button>
+                              {deleteColabConfirmId === c.id ? (
+                                <span className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteColab(c.id)}
+                                    className="px-2 py-1 rounded text-[11px] font-medium bg-red-600 text-white cursor-pointer"
+                                  >
+                                    Confirmar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteColabConfirmId(null)}
+                                    className="px-2 py-1 rounded text-[11px] cursor-pointer"
+                                    style={{
+                                      border: "1px solid var(--input-border)",
+                                      color: "var(--muted)",
+                                    }}
+                                  >
+                                    Não
+                                  </button>
                                 </span>
-                              </td>
-                              <td className="px-4 py-3 text-xs" style={{ color: "var(--muted)" }}>
-                                {formatDatePtBR(l.data_hora)}
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteColabConfirmId(c.id)}
+                                  title="Excluir colaborador"
+                                  className="p-1.5 rounded-lg transition-colors cursor-pointer hover:bg-red-500/10 text-red-400"
+                                  style={{ border: "1px solid var(--input-border)" }}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 4. ABA LOGS DE AUDITORIA */}
+          {tab === "logs" && (
+            <div
+              className="rounded-xl overflow-hidden"
+              style={{
+                background: `linear-gradient(135deg, var(--card-bg), var(--background))`,
+                border: "1px solid var(--card-border)",
+              }}
+            >
+              <div
+                className="px-4 py-3 flex items-center justify-between"
+                style={{ borderBottom: "1px solid var(--table-border)" }}
+              >
+                <span className="text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                  Últimos 200 registros de auditoria
+                </span>
+                <button
+                  type="button"
+                  onClick={loadAll}
+                  className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg cursor-pointer"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                    color: "var(--muted)",
+                  }}
+                >
+                  <RefreshCw size={12} />
+                  Atualizar
+                </button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead>
+                    <tr style={{ borderBottom: "1px solid var(--table-border)" }}>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Colaborador / ID Discord
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Conta Solicitada
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Status
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Data / Hora
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {logs.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="text-center py-12 text-sm" style={{ color: "var(--muted)" }}>
+                          Nenhum log registrado.
+                        </td>
+                      </tr>
+                    ) : (
+                      logs.map((l) => {
+                        const colab = colabByDiscordId.get(l.discord_user_id);
+                        const permitido = l.status.toUpperCase() === "PERMITIDO";
+                        return (
+                          <tr
+                            key={l.id}
+                            className="transition-colors"
+                            style={{ borderBottom: "1px solid var(--table-border)" }}
+                            onMouseEnter={(e) =>
+                              (e.currentTarget.style.background = "var(--table-row-hover)")
+                            }
+                            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                          >
+                            <td className="px-4 py-3">
+                              <div className="text-sm font-medium" style={{ color: "var(--foreground)" }}>
+                                {colab ? colab.nome : "Desconhecido"}
+                              </div>
+                              <div className="font-mono text-xs" style={{ color: "var(--muted)" }}>
+                                {l.discord_user_id}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-sm font-medium" style={{ color: "var(--foreground)" }}>
+                              {l.conta_apelido}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold"
+                                style={{
+                                  background: permitido
+                                    ? "color-mix(in srgb, var(--success) 15%, transparent)"
+                                    : "color-mix(in srgb, var(--danger) 15%, transparent)",
+                                  color: permitido ? "var(--success)" : "var(--danger)",
+                                }}
+                              >
+                                {l.status}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 text-xs" style={{ color: "var(--muted)" }}>
+                              {formatDatePtBR(l.data_hora)}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* MODAL 1: Liberar Acessos em Lote */}
+      {showBatchModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleLiberarAcesso}
+            className="w-full max-w-lg rounded-xl shadow-2xl overflow-hidden"
+            style={{
+              background: "var(--card-bg)",
+              border: "1px solid var(--card-border)",
+            }}
+          >
+            <div
+              className="px-5 py-4 flex items-center justify-between"
+              style={{ borderBottom: "1px solid var(--table-border)" }}
+            >
+              <h3 className="text-base font-semibold" style={{ color: "var(--foreground)" }}>
+                Liberar Acessos em Lote
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowBatchModal(false)}
+                className="p-1 rounded-lg cursor-pointer hover:bg-white/5"
+                style={{ color: "var(--muted)" }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
+                  Conta Google (ativas)
+                </label>
+                <select
+                  value={selectedConta}
+                  onChange={(e) => setSelectedConta(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg text-sm outline-none"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                    color: "var(--foreground)",
+                  }}
+                >
+                  <option value="">Selecione uma conta...</option>
+                  {contasAtivas.map((c) => (
+                    <option key={c.id} value={c.apelido}>
+                      {c.apelido} ({c.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                    Colaboradores ({selectedColabIds.length} selecionado(s))
+                  </label>
+                  {colaboradores.length > 0 && (
+                    <div className="flex items-center gap-3 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedColabIds(colaboradores.map((c) => c.discord_user_id))
+                        }
+                        className="underline cursor-pointer"
+                        style={{ color: "var(--accent-text)" }}
+                      >
+                        Todos
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedColabIds([])}
+                        className="underline cursor-pointer"
+                        style={{ color: "var(--muted)" }}
+                      >
+                        Limpar
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  className="max-h-60 overflow-y-auto rounded-lg p-2 space-y-1"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                  }}
+                >
+                  {colaboradores.length === 0 ? (
+                    <p className="text-xs text-center py-4" style={{ color: "var(--muted)" }}>
+                      Nenhum colaborador cadastrado.
+                    </p>
+                  ) : (
+                    colaboradores.map((c) => {
+                      const checked = selectedColabIds.includes(c.discord_user_id);
+                      return (
+                        <label
+                          key={c.id}
+                          className="flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-white/5 text-sm cursor-pointer"
+                          style={{ color: "var(--foreground)" }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleColabSelection(c.discord_user_id)}
+                          />
+                          <span className="truncate">{c.nome}</span>
+                          <span className="font-mono text-xs ml-auto" style={{ color: "var(--muted)" }}>
+                            {c.discord_user_id}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
                 </div>
               </div>
-            )}
-          </>
-        )}
-      </div>
+            </div>
+
+            <div
+              className="px-5 py-3.5 flex items-center justify-end gap-2"
+              style={{ borderTop: "1px solid var(--table-border)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setShowBatchModal(false)}
+                className="px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                style={{
+                  border: "1px solid var(--input-border)",
+                  color: "var(--muted)",
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={savingPerm}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                style={{
+                  background: `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`,
+                }}
+              >
+                <Check size={14} />
+                {savingPerm ? "Liberando..." : `Liberar Acesso (${selectedColabIds.length})`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL 2: Editar Acessos de uma Conta */}
+      {modalConta && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div
+            className="w-full max-w-lg rounded-xl shadow-2xl overflow-hidden"
+            style={{
+              background: "var(--card-bg)",
+              border: "1px solid var(--card-border)",
+            }}
+          >
+            <div
+              className="px-5 py-4 flex items-center justify-between"
+              style={{ borderBottom: "1px solid var(--table-border)" }}
+            >
+              <div>
+                <h3 className="text-base font-semibold" style={{ color: "var(--foreground)" }}>
+                  Gerenciar Acessos — {modalConta.apelido}
+                </h3>
+                <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+                  {modalConta.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalConta(null)}
+                className="p-1 rounded-lg hover:bg-white/5 cursor-pointer"
+                style={{ color: "var(--muted)" }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span style={{ color: "var(--muted)" }}>
+                  {modalSelectedIds.length} colaborador(es) com acesso
+                </span>
+                {colaboradores.length > 0 && (
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setModalSelectedIds(colaboradores.map((c) => c.discord_user_id))
+                      }
+                      className="underline cursor-pointer"
+                      style={{ color: "var(--accent-text)" }}
+                    >
+                      Selecionar todos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setModalSelectedIds([])}
+                      className="underline cursor-pointer"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      Remover todos
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div
+                className="max-h-72 overflow-y-auto rounded-lg p-2 space-y-1"
+                style={{
+                  background: "var(--input-bg)",
+                  border: "1px solid var(--input-border)",
+                }}
+              >
+                {colaboradores.length === 0 ? (
+                  <p className="text-sm text-center py-6" style={{ color: "var(--muted)" }}>
+                    Nenhum colaborador cadastrado.
+                  </p>
+                ) : (
+                  colaboradores.map((c) => {
+                    const checked = modalSelectedIds.includes(c.discord_user_id);
+                    return (
+                      <label
+                        key={c.id}
+                        className="flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-white/5 text-sm cursor-pointer"
+                        style={{ color: "var(--foreground)" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleModalColab(c.discord_user_id)}
+                        />
+                        <span className="font-medium truncate">{c.nome}</span>
+                        <span className="font-mono text-xs ml-auto" style={{ color: "var(--muted)" }}>
+                          {c.discord_user_id}
+                        </span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div
+              className="px-5 py-3.5 flex items-center justify-end gap-2"
+              style={{ borderTop: "1px solid var(--table-border)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setModalConta(null)}
+                className="px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                style={{
+                  border: "1px solid var(--input-border)",
+                  color: "var(--muted)",
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveModal}
+                disabled={savingModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                style={{
+                  background: `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`,
+                }}
+              >
+                <Save size={14} />
+                {savingModal ? "Salvando..." : "Salvar Acessos"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3: Cadastrar / Editar Conta Google */}
+      {showContaModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleSaveConta}
+            className="w-full max-w-md rounded-xl shadow-2xl overflow-hidden"
+            style={{
+              background: "var(--card-bg)",
+              border: "1px solid var(--card-border)",
+            }}
+          >
+            <div
+              className="px-5 py-4 flex items-center justify-between"
+              style={{ borderBottom: "1px solid var(--table-border)" }}
+            >
+              <h3 className="text-base font-semibold" style={{ color: "var(--foreground)" }}>
+                {editingContaId !== null ? "Editar Conta Google" : "Nova Conta Google"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowContaModal(false)}
+                className="p-1 rounded-lg hover:bg-white/5 cursor-pointer"
+                style={{ color: "var(--muted)" }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
+                  Apelido (lowercase, sem espaços)
+                </label>
+                <input
+                  type="text"
+                  value={contaApelido}
+                  onChange={(e) => setContaApelido(formatApelido(e.target.value))}
+                  placeholder="ex: google_ads_principal"
+                  className="w-full px-3 py-2 rounded-lg text-sm outline-none"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                    color: "var(--foreground)",
+                  }}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
+                  E-mail
+                </label>
+                <input
+                  type="email"
+                  value={contaEmail}
+                  onChange={(e) => setContaEmail(e.target.value)}
+                  placeholder="conta@empresa.com"
+                  className="w-full px-3 py-2 rounded-lg text-sm outline-none"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                    color: "var(--foreground)",
+                  }}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
+                  Secret Key (TOTP)
+                </label>
+                <div className="relative">
+                  <input
+                    type={showSecret ? "text" : "password"}
+                    value={contaSecret}
+                    onChange={(e) => setContaSecret(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full pl-3 pr-10 py-2 rounded-lg text-sm outline-none"
+                    style={{
+                      background: "var(--input-bg)",
+                      border: "1px solid var(--input-border)",
+                      color: "var(--foreground)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSecret((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    {showSecret ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <label className="inline-flex items-center gap-2 text-sm cursor-pointer" style={{ color: "var(--foreground)" }}>
+                  <input
+                    type="checkbox"
+                    checked={contaAberto}
+                    onChange={(e) => setContaAberto(e.target.checked)}
+                  />
+                  Acesso Aberto (qualquer colaborador)
+                </label>
+                <label className="inline-flex items-center gap-2 text-sm cursor-pointer" style={{ color: "var(--foreground)" }}>
+                  <input
+                    type="checkbox"
+                    checked={contaAtiva}
+                    onChange={(e) => setContaAtiva(e.target.checked)}
+                  />
+                  Conta Ativa
+                </label>
+              </div>
+            </div>
+
+            <div
+              className="px-5 py-3.5 flex items-center justify-end gap-2"
+              style={{ borderTop: "1px solid var(--table-border)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setShowContaModal(false)}
+                className="px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                style={{
+                  border: "1px solid var(--input-border)",
+                  color: "var(--muted)",
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={savingConta}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                style={{
+                  background: `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`,
+                }}
+              >
+                <Save size={14} />
+                {savingConta ? "Salvando..." : editingContaId !== null ? "Atualizar" : "Cadastrar"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL 4: Cadastrar / Editar Colaborador */}
+      {showColabModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleSaveColab}
+            className="w-full max-w-md rounded-xl shadow-2xl overflow-hidden"
+            style={{
+              background: "var(--card-bg)",
+              border: "1px solid var(--card-border)",
+            }}
+          >
+            <div
+              className="px-5 py-4 flex items-center justify-between"
+              style={{ borderBottom: "1px solid var(--table-border)" }}
+            >
+              <h3 className="text-base font-semibold" style={{ color: "var(--foreground)" }}>
+                {editingColabId !== null ? "Editar Colaborador" : "Novo Colaborador"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowColabModal(false)}
+                className="p-1 rounded-lg hover:bg-white/5 cursor-pointer"
+                style={{ color: "var(--muted)" }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
+                  Nome do Colaborador
+                </label>
+                <input
+                  type="text"
+                  value={colabNome}
+                  onChange={(e) => setColabNome(e.target.value)}
+                  placeholder="Ex: João Silva"
+                  className="w-full px-3 py-2 rounded-lg text-sm outline-none"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                    color: "var(--foreground)",
+                  }}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
+                  Discord User ID (numérico)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={colabDiscordId}
+                  onChange={(e) => setColabDiscordId(e.target.value.replace(/\D/g, ""))}
+                  placeholder="Ex: 123456789012345678"
+                  className="w-full px-3 py-2 rounded-lg text-sm font-mono outline-none"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                    color: "var(--foreground)",
+                  }}
+                />
+              </div>
+            </div>
+
+            <div
+              className="px-5 py-3.5 flex items-center justify-end gap-2"
+              style={{ borderTop: "1px solid var(--table-border)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setShowColabModal(false)}
+                className="px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                style={{
+                  border: "1px solid var(--input-border)",
+                  color: "var(--muted)",
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={savingColab}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                style={{
+                  background: `linear-gradient(135deg, var(--accent-gradient-from), var(--accent-gradient-to))`,
+                }}
+              >
+                <Save size={14} />
+                {savingColab ? "Salvando..." : editingColabId !== null ? "Atualizar" : "Cadastrar"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </DashboardLayout>
   );
 }
