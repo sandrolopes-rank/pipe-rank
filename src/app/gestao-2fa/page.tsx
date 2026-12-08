@@ -32,6 +32,7 @@ interface ContaGoogle {
   secret_key: string;
   acesso_aberto: boolean;
   ativa: boolean;
+  clientes?: string[] | null;
   criado_em: string;
 }
 
@@ -90,7 +91,7 @@ export default function Gestao2FAPage() {
   const priv = usePrivileges();
   const supabase = useMemo(() => createClient(), []);
 
-  const isAdmin = priv.isAdmin && priv.mode === "admin";
+  const canAccess = priv.canOpen("gestao-2fa");
 
   const [tab, setTab] = useState<SubTab>("permissoes");
   const [loading, setLoading] = useState(true);
@@ -127,6 +128,8 @@ export default function Gestao2FAPage() {
   const [showSecret, setShowSecret] = useState(false);
   const [contaAberto, setContaAberto] = useState(false);
   const [contaAtiva, setContaAtiva] = useState(true);
+  const [contaClientes, setContaClientes] = useState<string[]>([]);
+  const [novoClienteInput, setNovoClienteInput] = useState("");
   const [savingConta, setSavingConta] = useState(false);
   const [syncingDiscord, setSyncingDiscord] = useState(false);
 
@@ -179,12 +182,12 @@ export default function Gestao2FAPage() {
   }, [supabase]);
 
   useEffect(() => {
-    if (!priv.loading && isAdmin) {
+    if (!priv.loading && canAccess) {
       loadAll();
     } else if (!priv.loading) {
       setLoading(false);
     }
-  }, [priv.loading, isAdmin, loadAll]);
+  }, [priv.loading, canAccess, loadAll]);
 
   const syncDiscordMenu = async (silent = false) => {
     setSyncingDiscord(true);
@@ -351,6 +354,8 @@ export default function Gestao2FAPage() {
     setShowSecret(false);
     setContaAberto(false);
     setContaAtiva(true);
+    setContaClientes([]);
+    setNovoClienteInput("");
     setShowContaModal(true);
   };
 
@@ -362,7 +367,27 @@ export default function Gestao2FAPage() {
     setShowSecret(false);
     setContaAberto(c.acesso_aberto);
     setContaAtiva(c.ativa);
+    setContaClientes(Array.isArray(c.clientes) ? c.clientes : []);
+    setNovoClienteInput("");
     setShowContaModal(true);
+  };
+
+  const handleAddCliente = () => {
+    const parts = novoClienteInput
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setContaClientes((prev) => {
+      const set = new Set(prev);
+      for (const p of parts) set.add(p);
+      return Array.from(set);
+    });
+    setNovoClienteInput("");
+  };
+
+  const handleRemoveCliente = (nome: string) => {
+    setContaClientes((prev) => prev.filter((c) => c !== nome));
   };
 
   const handleSaveConta = async (e: React.FormEvent) => {
@@ -383,6 +408,7 @@ export default function Gestao2FAPage() {
             secret_key: contaSecret.trim(),
             acesso_aberto: contaAberto,
             ativa: contaAtiva,
+            clientes: contaClientes,
           })
           .eq("id", editingContaId);
         if (updErr) throw updErr;
@@ -394,6 +420,7 @@ export default function Gestao2FAPage() {
           secret_key: contaSecret.trim(),
           acesso_aberto: contaAberto,
           ativa: contaAtiva,
+          clientes: contaClientes,
         });
         if (insErr) throw insErr;
         notifySuccess(`Conta "${apelidoLimpo}" cadastrada.`);
@@ -532,7 +559,7 @@ export default function Gestao2FAPage() {
     );
   }
 
-  if (!isAdmin) {
+  if (!canAccess) {
     return (
       <DashboardLayout userEmail={priv.email}>
         <div
@@ -980,6 +1007,9 @@ export default function Gestao2FAPage() {
                         Visibilidade
                       </th>
                       <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                        Clientes
+                      </th>
+                      <th className="text-left px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
                         Criado em
                       </th>
                       <th className="text-right px-4 py-3 text-xs font-semibold" style={{ color: "var(--muted)" }}>
@@ -990,7 +1020,7 @@ export default function Gestao2FAPage() {
                   <tbody>
                     {contas.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="text-center py-12 text-sm" style={{ color: "var(--muted)" }}>
+                        <td colSpan={6} className="text-center py-12 text-sm" style={{ color: "var(--muted)" }}>
                           Nenhuma conta cadastrada.
                         </td>
                       </tr>
@@ -1053,6 +1083,34 @@ export default function Gestao2FAPage() {
                             >
                               {c.acesso_aberto ? "Aberta" : "Restrita"}
                             </span>
+                          </td>
+                          <td className="px-4 py-3">
+                            {Array.isArray(c.clientes) && c.clientes.length > 0 ? (
+                              <div className="flex flex-wrap gap-1 max-w-xs">
+                                {c.clientes.slice(0, 3).map((cli) => (
+                                  <span
+                                    key={cli}
+                                    className="px-2 py-0.5 rounded-md text-[11px]"
+                                    style={{
+                                      background: "var(--input-bg)",
+                                      border: "1px solid var(--input-border)",
+                                      color: "var(--foreground)",
+                                    }}
+                                  >
+                                    {cli}
+                                  </span>
+                                ))}
+                                {c.clientes.length > 3 && (
+                                  <span className="text-[11px] px-1" style={{ color: "var(--muted)" }}>
+                                    +{c.clientes.length - 3}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-xs" style={{ color: "var(--muted)" }}>
+                                —
+                              </span>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-xs" style={{ color: "var(--foreground)" }}>
                             {formatDateShort(c.criado_em)}
@@ -1394,7 +1452,7 @@ export default function Gestao2FAPage() {
                 </div>
 
                 <div
-                  className="max-h-60 overflow-y-auto rounded-lg p-2 space-y-1"
+                  className="max-h-60 overflow-y-auto rounded-lg"
                   style={{
                     background: "var(--input-bg)",
                     border: "1px solid var(--input-border)",
@@ -1410,15 +1468,18 @@ export default function Gestao2FAPage() {
                       return (
                         <label
                           key={c.id}
-                          className="flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-white/5 text-sm cursor-pointer"
-                          style={{ color: "var(--foreground)" }}
+                          className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-white/5 text-sm cursor-pointer last:border-b-0"
+                          style={{
+                            color: "var(--foreground)",
+                            borderBottom: "1px solid var(--table-border)",
+                          }}
                         >
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() => toggleColabSelection(c.discord_user_id)}
                           />
-                          <span className="truncate">{c.nome}</span>
+                          <span className="truncate font-medium">{c.nome}</span>
                           <span className="font-mono text-xs ml-auto" style={{ color: "var(--muted)" }}>
                             {c.discord_user_id}
                           </span>
@@ -1523,7 +1584,7 @@ export default function Gestao2FAPage() {
               </div>
 
               <div
-                className="max-h-72 overflow-y-auto rounded-lg p-2 space-y-1"
+                className="max-h-72 overflow-y-auto rounded-lg"
                 style={{
                   background: "var(--input-bg)",
                   border: "1px solid var(--input-border)",
@@ -1539,8 +1600,11 @@ export default function Gestao2FAPage() {
                     return (
                       <label
                         key={c.id}
-                        className="flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-white/5 text-sm cursor-pointer"
-                        style={{ color: "var(--foreground)" }}
+                        className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-white/5 text-sm cursor-pointer last:border-b-0"
+                        style={{
+                          color: "var(--foreground)",
+                          borderBottom: "1px solid var(--table-border)",
+                        }}
                       >
                         <input
                           type="checkbox"
@@ -1700,6 +1764,78 @@ export default function Gestao2FAPage() {
                   />
                   Conta Ativa
                 </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--muted)" }}>
+                  Clientes vinculados a esta chave ({contaClientes.length})
+                </label>
+                <div className="flex gap-2 mb-2">
+                  <input
+                    type="text"
+                    value={novoClienteInput}
+                    onChange={(e) => setNovoClienteInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddCliente();
+                      }
+                    }}
+                    placeholder="Nome do cliente (ou separe por vírgula)"
+                    className="flex-1 px-3 py-2 rounded-lg text-sm outline-none"
+                    style={{
+                      background: "var(--input-bg)",
+                      border: "1px solid var(--input-border)",
+                      color: "var(--foreground)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCliente}
+                    className="px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                    style={{
+                      background: "var(--input-bg)",
+                      border: "1px solid var(--input-border)",
+                      color: "var(--foreground)",
+                    }}
+                  >
+                    Adicionar
+                  </button>
+                </div>
+                <div
+                  className="max-h-36 overflow-y-auto rounded-lg"
+                  style={{
+                    background: "var(--input-bg)",
+                    border: "1px solid var(--input-border)",
+                  }}
+                >
+                  {contaClientes.length === 0 ? (
+                    <p className="text-xs text-center py-3" style={{ color: "var(--muted)" }}>
+                      Nenhum cliente vinculado.
+                    </p>
+                  ) : (
+                    contaClientes.map((cli) => (
+                      <div
+                        key={cli}
+                        className="flex items-center justify-between px-3 py-2 text-sm last:border-b-0"
+                        style={{
+                          color: "var(--foreground)",
+                          borderBottom: "1px solid var(--table-border)",
+                        }}
+                      >
+                        <span className="truncate">{cli}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCliente(cli)}
+                          className="p-1 rounded hover:bg-red-500/10 text-red-400 cursor-pointer"
+                          title="Remover cliente"
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             </div>
 

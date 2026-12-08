@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
-import { getCallerWithSession, unauthorized, forbidden } from "@/lib/api-auth";
+import { getCallerWithSession, unauthorized } from "@/lib/api-auth";
 import { createClient } from "@/lib/supabase/server";
 
 export async function POST(request: Request) {
   const caller = await getCallerWithSession(request);
   if (!caller) return unauthorized();
-  if (!caller.isAdmin) return forbidden("Apenas administradores podem sincronizar o Discord.");
 
   const appId = process.env.DISCORD_APP_ID;
   const botToken = process.env.DISCORD_BOT_TOKEN;
