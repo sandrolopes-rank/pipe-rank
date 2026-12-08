@@ -22,6 +22,7 @@ import {
   AlertTriangle,
   ClipboardList,
   LayoutGrid,
+  ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
@@ -69,6 +70,7 @@ const upcomingItems = [
 const adminItems = [
   { label: "Analytics", href: "/analytics", icon: BarChart3 },
   { label: "Usuários", href: "/usuarios", icon: Users },
+  { label: "Gestão 2FA", href: "/gestao-2fa", icon: ShieldCheck },
 ];
 
 // Itens de notificação já abertos individualmente (chave -> ref de updated_at/created_at)
@@ -87,6 +89,7 @@ const PAGE_ICONS: Partial<Record<PageKey, LucideIcon>> = {
   analytics: BarChart3,
   alertas: AlertTriangle,
   planos: ClipboardList,
+  "gestao-2fa": ShieldCheck,
 };
 const pageIcon = (key: PageKey): LucideIcon => PAGE_ICONS[key] ?? LayoutGrid;
 

@@ -33,6 +33,11 @@ export const AUTO_PAGES: AutoPage[] = [
     "label": "Gerencial"
   },
   {
+    "key": "gestao-2fa",
+    "href": "/gestao-2fa",
+    "label": "Gestao 2fa"
+  },
+  {
     "key": "overview",
     "href": "/overview",
     "label": "Overview"
